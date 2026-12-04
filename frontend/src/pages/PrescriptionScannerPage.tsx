@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { IndianRupee } from 'lucide-react';
+import { IndianRupee, ShieldAlert, Check, Pencil, BookOpen, GitBranch } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import { SearchBar } from '../components/SearchBar';
@@ -27,6 +27,10 @@ export const PrescriptionScannerPage: React.FC = () => {
   const [combinedAnalysis, setCombinedAnalysis] = useState<any>(null);
   const [checkingInteractions, setCheckingInteractions] = useState<boolean>(false);
 
+  // Track inline editing state for LASA / low-confidence medicines: "rxId-medIdx"
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<string>('');
+
   const handleNewPrescriptionScan = (data: any) => {
     const newRecord: PrescriptionRecord = {
       id: Date.now(),
@@ -45,7 +49,60 @@ export const PrescriptionScannerPage: React.FC = () => {
   const handleClearAll = () => {
     setPrescriptions([]);
     setCombinedAnalysis(null);
+    setEditingKey(null);
   };
+
+  // Human-in-the-loop LASA Gate: User confirms OCR read is accurate
+  const handleConfirmMedicine = (rxId: number, medIdx: number) => {
+    setPrescriptions((prev) =>
+      prev.map((rx) =>
+        rx.id !== rxId
+          ? rx
+          : {
+              ...rx,
+              medicines: rx.medicines.map((m, idx) =>
+                idx === medIdx
+                  ? { ...m, requires_confirmation: false, gate_status: 'user_confirmed' }
+                  : m
+              ),
+            }
+      )
+    );
+  };
+
+  // Human-in-the-loop LASA Gate: User corrects misread medicine name inline
+  const handleSaveEditedMedicine = (rxId: number, medIdx: number) => {
+    const trimmed = editDraft.trim();
+    if (!trimmed) return;
+
+    setPrescriptions((prev) =>
+      prev.map((rx) =>
+        rx.id !== rxId
+          ? rx
+          : {
+              ...rx,
+              medicines: rx.medicines.map((m, idx) =>
+                idx === medIdx
+                  ? {
+                      ...m,
+                      brand_name: trimmed,
+                      generic_name: trimmed,
+                      active_ingredients: [trimmed],
+                      requires_confirmation: false,
+                      gate_status: 'user_edited',
+                    }
+                  : m
+              ),
+            }
+      )
+    );
+    setEditingKey(null);
+    setEditDraft('');
+  };
+
+  const hasUnconfirmedLasa = prescriptions.some((rx) =>
+    rx.medicines.some((med: any) => Boolean(med?.requires_confirmation))
+  );
 
   const allDetectedBrands = Array.from(
     new Set(
@@ -70,6 +127,11 @@ export const PrescriptionScannerPage: React.FC = () => {
   useEffect(() => {
     if (prescriptions.length === 0) {
       setCombinedAnalysis(null);
+      return;
+    }
+
+    // Pause automatic Knowledge Graph interaction check until user confirms/edits any flagged LASA medicine
+    if (hasUnconfirmedLasa) {
       return;
     }
 
@@ -108,7 +170,7 @@ export const PrescriptionScannerPage: React.FC = () => {
     };
 
     evaluateCrossPrescriptionInteractions();
-  }, [prescriptions]);
+  }, [prescriptions, hasUnconfirmedLasa]);
 
   const activeStep = prescriptions.length === 0 ? 1 : combinedAnalysis ? 2 : 1;
 
@@ -199,8 +261,21 @@ export const PrescriptionScannerPage: React.FC = () => {
         <SearchBar onSearchResult={handleNewPrescriptionScan} />
       </div>
 
+      {/* Pending LASA Safety Gate Notice */}
+      {hasUnconfirmedLasa && (
+        <div className="mb-6 p-4 rounded-2xl border border-amber-300 bg-amber-50 text-amber-950 flex items-start gap-3 shadow-2xs">
+          <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <div className="text-xs sm:text-sm">
+            <p className="font-bold">Human-in-the-Loop LASA Safety Gate Active</p>
+            <p className="text-amber-800 mt-0.5">
+              One or more scanned medicines matched a Look-Alike/Sound-Alike (LASA) brand or had medium OCR confidence. Please click <strong>Confirm</strong> or <strong>Edit</strong> on the highlighted card below before running the interaction report.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Combined Cross-Prescription Safety Alert Banner */}
-      {combinedAnalysis && (
+      {combinedAnalysis && !hasUnconfirmedLasa && (
         <div className="mb-8 p-4 sm:p-5 rounded-2xl border border-slate-200 bg-white shadow-sm space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <div>
@@ -236,14 +311,43 @@ export const PrescriptionScannerPage: React.FC = () => {
                 {t.interactionsFoundSuffix}
               </p>
               {combinedAnalysis.interactions.map((item: any, idx: number) => (
-                <InteractionCard
-                  key={idx}
-                  ingredientA={item.ingredient_a}
-                  ingredientB={item.ingredient_b}
-                  severity={item.severity}
-                  description={item.interaction_description}
-                  management={item.management_information}
-                />
+                <div key={idx} className="space-y-2">
+                  <InteractionCard
+                    ingredientA={item.ingredient_a}
+                    ingredientB={item.ingredient_b}
+                    severity={item.severity}
+                    description={item.interaction_description}
+                    management={item.management_information}
+                  />
+
+                  {/* 2-Hop Knowledge Graph Plain-English Summary, Pathway & Regulatory Citation Strip */}
+                  {(item.plain_summary || item.causal_path || item.evidence_citation || item.source_name) && (
+                    <div className="ml-2 sm:ml-4 p-3.5 rounded-xl border border-slate-200 bg-slate-900 text-slate-100 space-y-2">
+                      {item.plain_summary && (
+                        <p className="text-xs sm:text-sm font-medium text-white leading-relaxed">
+                          💡 {item.plain_summary}
+                        </p>
+                      )}
+                      {item.causal_path && (
+                        <div className="flex items-start gap-2 font-mono text-[11px] text-teal-300 bg-slate-800/80 px-2.5 py-1.5 rounded-lg">
+                          <GitBranch className="w-3.5 h-3.5 text-teal-400 shrink-0 mt-0.5" />
+                          <span>{item.causal_path}</span>
+                        </div>
+                      )}
+                      {(item.evidence_citation || item.source_name) && (
+                        <div className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                          <BookOpen className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                          <span>
+                            Provenance:{' '}
+                            <strong className="text-white">
+                              {item.evidence_citation || item.source_name}
+                            </strong>
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               ))}
             </div>
           )}
@@ -299,15 +403,115 @@ export const PrescriptionScannerPage: React.FC = () => {
               </p>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4">
-                {rx.medicines.map((med: any, idx: number) => (
-                  <MedicineCard
-                    key={idx}
-                    brandName={med.brand_name}
-                    genericName={med.generic_name}
-                    strength={med.strength}
-                    ingredients={med.active_ingredients}
-                  />
-                ))}
+                {rx.medicines.map((med: any, idx: number) => {
+                  const cardKey = `${rx.id}-${idx}`;
+                  const isEditing = editingKey === cardKey;
+                  const needsConfirm = Boolean(med.requires_confirmation);
+                  const confidencePct = Math.round((med.match_confidence ?? 0.95) * 100);
+
+                  return (
+                    <div
+                      key={idx}
+                      className={`rounded-2xl p-2.5 transition ${
+                        needsConfirm
+                          ? 'bg-amber-50/80 border-2 border-amber-300'
+                          : 'bg-white/60 border border-slate-200/80'
+                      }`}
+                    >
+                      <MedicineCard
+                        brandName={med.brand_name}
+                        genericName={med.generic_name}
+                        strength={med.strength}
+                        ingredients={med.active_ingredients}
+                      />
+
+                      {/* WHO ATC Therapeutic Class Pills + OCR Confidence */}
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5 px-1">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            needsConfirm
+                              ? 'bg-amber-200 text-amber-900'
+                              : 'bg-emerald-100 text-emerald-800'
+                          }`}
+                        >
+                          {needsConfirm ? `Verify (${confidencePct}%)` : `OCR ${confidencePct}%`}
+                        </span>
+
+                        {Array.isArray(med.who_atc) &&
+                          med.who_atc.map((atc: any, atcIdx: number) => (
+                            <span
+                              key={atcIdx}
+                              className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-800"
+                            >
+                              <strong className="font-mono text-indigo-950">
+                                ATC {atc.atc_code}
+                              </strong>
+                              <span>• {atc.therapeutic_class}</span>
+                            </span>
+                          ))}
+                      </div>
+
+                      {/* Interactive LASA / Low-Confidence Confirmation Banner */}
+                      {needsConfirm && (
+                        <div className="mt-2.5 p-2.5 rounded-xl bg-amber-100/90 border border-amber-300 text-amber-950 space-y-2">
+                          <p className="text-[11px] font-medium leading-snug">
+                            ⚠️{' '}
+                            {med.confirmation_prompt ||
+                              `LASA safety check required for "${med.brand_name}". Please confirm or edit.`}
+                          </p>
+
+                          {isEditing ? (
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={editDraft}
+                                onChange={(e) => setEditDraft(e.target.value)}
+                                className="flex-1 rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-xs font-semibold text-slate-900 focus:outline-none"
+                                placeholder="Correct medicine name..."
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleSaveEditedMedicine(rx.id, idx)}
+                                className="rounded-lg bg-teal-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-teal-800 cursor-pointer"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingKey(null)}
+                                className="rounded-lg bg-white px-2 py-1 text-[11px] text-slate-600 border border-slate-300 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleConfirmMedicine(rx.id, idx)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 cursor-pointer"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                Confirm "{med.brand_name}"
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingKey(cardKey);
+                                  setEditDraft(med.brand_name || '');
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-white border border-slate-300 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                Edit Name
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

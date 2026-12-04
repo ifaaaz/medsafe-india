@@ -4,23 +4,6 @@ interface SearchBarProps {
   onSearchResult?: (data: any) => void;
 }
 
-const BRAND_SALT_FALLBACK: Record<string, string[]> = {
-  warf: ['Warfarin'],
-  warfarin: ['Warfarin'],
-  ecosprin: ['Aspirin'],
-  aspirin: ['Aspirin'],
-  combiflam: ['Ibuprofen', 'Paracetamol'],
-  forcan: ['Fluconazole'],
-  fluconazole: ['Fluconazole'],
-  flagyl: ['Metronidazole'],
-  metronidazole: ['Metronidazole'],
-  telma: ['Telmisartan'],
-  'pan-d': ['Pantoprazole', 'Domperidone'],
-  dolo: ['Paracetamol'],
-  augmentin: ['Amoxicillin', 'Clavulanic Acid'],
-  atorva: ['Atorvastatin'],
-};
-
 export const SearchBar: React.FC<SearchBarProps> = ({ onSearchResult }) => {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -62,65 +45,10 @@ export const SearchBar: React.FC<SearchBarProps> = ({ onSearchResult }) => {
 
       const data = await response.json();
 
-      // Merge any OCR candidates that the backend catalog filter skipped
-      const existingMeds: any[] = Array.isArray(data.detected_medicines)
-        ? [...data.detected_medicines]
-        : [];
-      const seenNames = new Set(
-        existingMeds.map((m) =>
-          (m.brand_name || m.name || m.generic_name || '').toLowerCase().trim()
-        )
-      );
-
-      if (Array.isArray(data.candidates)) {
-        data.candidates.forEach((cand: any) => {
-          const brand = (cand.brand_name || cand.brand || '').trim();
-          const key = brand.toLowerCase();
-          if (!brand || key === 'sample medicine' || seenNames.has(key)) return;
-
-          // Check partial overlap so "Warf" isn't duplicated if "Warf 5mg" is already there
-          const alreadyPresent = Array.from(seenNames).some(
-            (existing) => existing.includes(key) || key.includes(existing)
-          );
-          if (alreadyPresent) return;
-
-          seenNames.add(key);
-
-          // Resolve active ingredients from candidate or Indian brand map
-          let ingredients: string[] = Array.isArray(cand.active_ingredients)
-            ? cand.active_ingredients
-            : [];
-
-          if (ingredients.length === 0 && cand.generic_name) {
-            ingredients = cand.generic_name
-              .split('+')
-              .map((s: string) => s.replace(/\b(sodium|hydrochloride|citrate)\b/gi, '').trim())
-              .filter(Boolean);
-          }
-
-          if (ingredients.length === 0) {
-            const matchedKey = Object.keys(BRAND_SALT_FALLBACK).find((k) => key.includes(k));
-            if (matchedKey) ingredients = BRAND_SALT_FALLBACK[matchedKey];
-          }
-
-          existingMeds.push({
-            brand_name: brand,
-            generic_name: cand.generic_name || ingredients.join(' + ') || brand,
-            strength: cand.strength || 'Standard',
-            active_ingredients: ingredients.length > 0 ? ingredients : [brand],
-          });
-        });
-      }
-
-      const enrichedData = {
-        ...data,
-        detected_medicines: existingMeds,
-      };
-
       if (onSearchResult) {
-        onSearchResult(enrichedData);
+        onSearchResult(data);
       } else {
-        console.log('Analysis Result:', enrichedData);
+        console.log('Analysis Result:', data);
       }
     } catch (err: any) {
       setError(err.message || 'An error occurred during prescription analysis.');
