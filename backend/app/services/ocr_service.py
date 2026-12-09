@@ -8,9 +8,13 @@ from metaphone import doublemetaphone
 import cv2
 import numpy as np
 from fastapi import UploadFile, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 import pytesseract
+from google.genai import types
+
 from app.models.medicine import MedicineBrand
+from app.services.ai_fallback_service import generate_with_key_rotation
 
 _rapid_ocr_engine = None
 _rapid_ocr_attempted = False
@@ -41,7 +45,6 @@ ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_FILE_SIZE_MB = 5
 
 # High-risk Indian Look-Alike / Sound-Alike (LASA) brand clusters
-# Any match hitting these pairs forces human confirmation even at high similarity.
 INDIAN_LASA_CLUSTERS = [
     {"losar", "lasix"},                 # Losartan (BP) vs Furosemide (Diuretic)
     {"olvance", "oleanz"},              # Olmesartan (BP) vs Olanzapine (Antipsychotic)
@@ -52,7 +55,7 @@ INDIAN_LASA_CLUSTERS = [
     {"azithral", "azee", "azoran"},     # Azithromycin (Antibiotic) vs Azathioprine (Immunosuppressant)
 ]
 
-# Manufacturer logos & names printed on Indian tablet strips (prevents false RxNorm hits)
+# Manufacturer logos & names printed on Indian tablet strips
 PHARMA_MANUFACTURER_NOISE = {
     "mankind", "mankindi", "mankindl", "cipla", "sun pharma", "lupin",
     "dr reddys", "dr. reddy", "alkem", "aristo", "micro labs", "gsk",
@@ -70,6 +73,16 @@ INN_SYNONYM_MAP = {
 }
 
 
+class TranscribedMedicineItem(BaseModel):
+    brand_or_salt: str = Field(description="Cleaned medicine brand name or generic salt name")
+    strength: str = Field(default="Standard", description="Dosage strength like 500mg, 40mg, 5ml, or Standard")
+    dosage_form: str = Field(default="Tablet", description="Tablet, Capsule, Syrup, Injection, or Drops")
+
+
+class HandwritingPrescriptionList(BaseModel):
+    medicines: list[TranscribedMedicineItem]
+
+
 def canonical_salt(salt: str) -> str:
     """Normalize US vs. Indian/WHO INN salt synonyms to a single canonical molecule name."""
     s = salt.lower().strip()
@@ -81,7 +94,6 @@ def canonical_salt(salt: str) -> str:
 # ==============================================================================
 
 def _char_trigrams(text: str) -> set[str]:
-    """Generate padded 3-character n-grams (similar to PostgreSQL pg_trgm)."""
     cleaned = re.sub(r"[^a-z0-9]", "", text.lower())
     if not cleaned:
         return set()
@@ -90,7 +102,6 @@ def _char_trigrams(text: str) -> set[str]:
 
 
 def trigram_similarity(a: str, b: str) -> float:
-    """Compute Jaccard similarity between character trigram sets (0.0 to 1.0)."""
     tg_a, tg_b = _char_trigrams(a), _char_trigrams(b)
     if not tg_a or not tg_b:
         return 0.0
@@ -100,7 +111,6 @@ def trigram_similarity(a: str, b: str) -> float:
 
 
 def phonetic_similarity(a: str, b: str) -> float:
-    """Compute Double Metaphone phonetic similarity for sound-alike Indian brands."""
     clean_a = re.sub(r"[^a-z]", "", a.lower())
     clean_b = re.sub(r"[^a-z]", "", b.lower())
     if not clean_a or not clean_b:
@@ -109,20 +119,17 @@ def phonetic_similarity(a: str, b: str) -> float:
     dm_a = doublemetaphone(clean_a)
     dm_b = doublemetaphone(clean_b)
 
-    # Exact primary or secondary phonetic code match
     if dm_a[0] and dm_a[0] == dm_b[0]:
         return 1.0
     if (dm_a[0] and dm_a[0] == dm_b[1]) or (dm_a[1] and dm_a[1] == dm_b[0]):
         return 0.85
 
-    # Partial phonetic prefix overlap
     if dm_a[0] and dm_b[0]:
         return trigram_similarity(dm_a[0], dm_b[0])
     return 0.0
 
 
 def is_lasa_risk_brand(brand_a: str, brand_b: str = "") -> bool:
-    """Check whether either brand belongs to a known high-risk Indian LASA pair."""
     tokens = {
         re.sub(r"[^a-z]", "", w)
         for w in f"{brand_a} {brand_b}".lower().split()
@@ -134,14 +141,6 @@ def is_lasa_risk_brand(brand_a: str, brand_b: str = "") -> bool:
 def hybrid_lasa_match(
     query_brand: str, candidates: list[str]
 ) -> tuple[str | None, float, str, str | None]:
-    """
-    Combines 70% Character Trigram similarity + 30% Double Metaphone phonetic score,
-    then applies a 3-Tier Clinical Safety Gate:
-      - Tier 1 (Auto-Accept): >= 0.90 score AND not a flagged LASA brand
-      - Tier 2 (Needs Confirmation): 0.75 - 0.89 score OR flagged LASA brand
-      - Tier 3 (Reject / Unmatched): < 0.75 score (refuses to silently guess)
-    Returns: (matched_name, confidence_score, gate_status, confirmation_prompt)
-    """
     best_name = None
     best_score = 0.0
 
@@ -175,7 +174,7 @@ def hybrid_lasa_match(
 
 
 # ==============================================================================
-# STAGE 2: MEMORY-BOUNDED COMPUTER VISION PREPROCESSING & MULTI-ENGINE OCR
+# STAGE 2: MEMORY-BOUNDED CV PREPROCESSING + MULTI-ENGINE & VISION OCR
 # ==============================================================================
 
 def validate_and_save_image(file: UploadFile) -> str:
@@ -196,7 +195,6 @@ def validate_and_save_image(file: UploadFile) -> str:
 
 
 def _deskew_gray(gray: np.ndarray) -> np.ndarray:
-    """Detect dominant text-line tilt via Probabilistic Hough Transform and rotate upright."""
     edges = cv2.Canny(gray, 50, 150, apertureSize=3)
     lines = cv2.HoughLinesP(
         edges, rho=1, theta=np.pi / 180, threshold=80, minLineLength=60, maxLineGap=10
@@ -241,7 +239,6 @@ def preprocess_image(image_path: str) -> tuple[str, str]:
         if np.min(gray) < 30 and np.mean(gray) < 110:
             gray = cv2.bitwise_not(gray)
 
-        # Bound resolution to prevent multi-megapixel RAM spikes on 512MB containers
         h, w = gray.shape[:2]
         max_dim = max(h, w)
         if max_dim > 1400:
@@ -323,12 +320,73 @@ def run_ocr_extraction(clahe_path: str, sauvola_path: str) -> str:
     return ""
 
 
+def extract_medicines_with_gemini_vision(raw_image_path: str) -> list[str]:
+    """
+    Uses Gemini 2.5 Flash Vision with automatic API key rotation on the clean
+    original camera photo (not binarized/CLAHE) to decipher messy doctor handwriting.
+    """
+    if not raw_image_path or not os.path.exists(raw_image_path):
+        return []
+
+    try:
+        bgr = cv2.imread(raw_image_path)
+        if bgr is None:
+            return []
+
+        h, w = bgr.shape[:2]
+        max_dim = max(h, w)
+        if max_dim > 1600:
+            scale = 1600.0 / max_dim
+            bgr = cv2.resize(bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        del bgr
+        if not ok:
+            return []
+
+        img_bytes = buf.tobytes()
+
+        prompt = (
+            "You are an expert Indian clinical pharmacist reading a messy, cursive doctor's prescription "
+            "or medicine strip photo. Extract EVERY prescribed medicine (brand name or generic salt) "
+            "along with its strength (e.g., 500mg, 40mg, 5ml) and dosage form (Tablet, Capsule, Syrup, Injection). "
+            "Fix obvious cursive handwriting misspellings (for example: 'warfin' -> 'Warfarin', "
+            "'digoxn' -> 'Digoxin', 'pantp' -> 'Pantop', 'azthral' -> 'Azithral'). "
+            "Ignore clinic headers, patient details, doctor signatures, and dosing schedules like 1-0-1 or BD."
+        )
+
+        response = generate_with_key_rotation(
+            contents=[
+                types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=HandwritingPrescriptionList,
+                temperature=0.1,
+            ),
+        )
+
+        parsed = HandwritingPrescriptionList.model_validate_json(response.text)
+        lines = []
+        for item in parsed.medicines:
+            name = item.brand_or_salt.strip()
+            if not name:
+                continue
+            strength = item.strength.strip() if item.strength and item.strength.lower() != "standard" else ""
+            form = item.dosage_form.strip() if item.dosage_form else "Tablet"
+            lines.append(f"{form} {name} {strength}".strip())
+        return lines
+    except Exception:
+        return []
+
+
 # ==============================================================================
-# STAGE 3: CLINICAL SALT RESOLUTION & PARSING
+# STAGE 3: SELF-LEARNING CLINICAL SALT RESOLUTION & DATABASE AUTO-CACHE
 # ==============================================================================
 
 def lookup_rxnorm_and_openfda(query_name: str):
-    """Automatically resolve unknown brand or generic names using NIH RxNorm + OpenFDA."""
+    """Automatically resolve any unseen brand or generic name via NIH RxNorm + OpenFDA."""
     clean_query = re.sub(
         r'\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml)?\b', '', query_name, flags=re.IGNORECASE
     ).strip()
@@ -383,11 +441,11 @@ def lookup_rxnorm_and_openfda(query_name: str):
 
 
 def get_drug_details(brand_name: str):
-    """3-Tier Automatic Salt Resolver with LASA-Safe Trigram + Phonetic Matching."""
     key = brand_name.lower().strip()
 
     INDIAN_BRAND_MAP = [
-        (["warf", "warfarin"], ("Warfarin Sodium", "Cipla Limited")),
+        (["warf", "warfin", "warfarin"], ("Warfarin Sodium", "Cipla Limited")),
+        (["digoxin", "lanoxin"], ("Digoxin", "GSK India")),
         (["losar", "losartan"], ("Losartan Potassium", "Unichem Laboratories")),
         (["lasix", "furosemide"], ("Furosemide", "Sanofi India")),
         (["forcan", "fluka", "zocon", "fluconazole"], ("Fluconazole", "Cipla Limited")),
@@ -416,7 +474,6 @@ def get_drug_details(brand_name: str):
         (["omez", "omeprazole"], ("Omeprazole", "Dr. Reddy's Laboratories")),
     ]
 
-    # Build flat term -> (salt, mfg) index for hybrid Trigram + Double Metaphone lookup
     term_lookup: dict[str, tuple[str, str]] = {}
     for terms, details in INDIAN_BRAND_MAP:
         for t in terms:
@@ -429,7 +486,7 @@ def get_drug_details(brand_name: str):
         salt, mfg = term_lookup[matched_term]
         return salt, mfg, score, gate_status, confirm_prompt
 
-    # Tier 2: Live NIH RxNorm + OpenFDA lookup for unseen brands
+    # Tier 2: Live NIH RxNorm + OpenFDA lookup for any new/unseen drug (auto-cached to PostgreSQL)
     api_generic, api_mfg = lookup_rxnorm_and_openfda(brand_name)
     if api_generic:
         return api_generic, api_mfg, 0.88, "auto_accepted", None
@@ -465,6 +522,37 @@ def get_drug_details(brand_name: str):
         "rejected_low_confidence",
         f"Low OCR confidence for '{brand_name}' (65%). Please verify spelling before checking.",
     )
+
+
+def _auto_cache_medicine_to_db(
+    db: Session,
+    brand_name: str,
+    generic_name: str,
+    manufacturer: str,
+    dosage_form: str,
+    strength: str,
+    db_brand_map: dict[str, MedicineBrand],
+) -> None:
+    """Persist verified new medicines into PostgreSQL so future scans resolve instantaneously."""
+    norm_key = re.sub(r"\s+", " ", brand_name.strip().lower())
+    if not norm_key or norm_key in db_brand_map:
+        return
+
+    try:
+        new_med = MedicineBrand(
+            brand_name=brand_name.strip(),
+            generic_name=generic_name,
+            normalized_brand_name=norm_key,
+            manufacturer=manufacturer,
+            dosage_form=dosage_form,
+            strength=strength,
+        )
+        db.add(new_med)
+        db.commit()
+        db.refresh(new_med)
+        db_brand_map[norm_key] = new_med
+    except Exception:
+        db.rollback()
 
 
 def extract_active_salts(generic_name: str, fallback_brand: str) -> list[str]:
@@ -520,7 +608,6 @@ def smart_parse_line(line_text: str):
             strength = f"{num_match.group(1)}mg"
             clean = clean[:num_match.start()] + clean[num_match.end():]
 
-    # Split glued Indian Pharmacopoeia tokens ("Tabletsip" -> "Tablets IP", "Paracetamolip" -> "Paracetamol IP")
     clean = re.sub(r'(tablets?|capsules?)(ip|bp|usp)\b', r'\1 \2', clean, flags=re.IGNORECASE)
     clean = re.sub(r'([a-z]{4,})(ip|bp|usp)\b', r'\1 \2', clean, flags=re.IGNORECASE)
 
@@ -537,7 +624,6 @@ def smart_parse_line(line_text: str):
 
 
 def is_noise_or_header_line(line: str) -> bool:
-    """Filter out clinic headers, standalone dosage forms, blister-pack boilerplate, batch/MRP stamps, and manufacturer logos."""
     lower = line.lower().strip()
     if len(lower) < 3:
         return True
@@ -554,7 +640,6 @@ def is_noise_or_header_line(line: str) -> bool:
     if stripped_parens in noise_exact:
         return True
 
-    # Filter manufacturer names / logos printed on foil strips
     alpha_only = re.sub(r'[^a-z\s]', '', stripped_parens).strip()
     if alpha_only in PHARMA_MANUFACTURER_NOISE:
         return True
@@ -562,7 +647,6 @@ def is_noise_or_header_line(line: str) -> bool:
     if re.fullmatch(r'[\d\-\s\(\)a-z]{1,6}', stripped_parens) and not re.search(r'[a-z]{3,}', stripped_parens):
         return True
 
-    # Clinic headers + Indian blister-pack statutory warnings & batch/MRP stamps
     header_and_strip_keywords = [
         "clinic", "hospital", "medical", "centre", "center", "pharmacy",
         "patient", "dr.", "doctor", "date", "age", "sex", "gender", "address", "phone", "mob",
@@ -577,6 +661,91 @@ def is_noise_or_header_line(line: str) -> bool:
     return False
 
 
+def _parse_lines_to_candidates(
+    lines: list[str],
+    db: Session,
+    db_brand_map: dict[str, MedicineBrand],
+) -> list[dict]:
+    candidates = []
+    seen_brands = set()
+    all_db_names = list(db_brand_map.keys())
+
+    for line in lines[:15]:
+        brand_name, strength, form = smart_parse_line(line)
+        if brand_name == "Unknown Medicine" or len(brand_name) < 2:
+            continue
+
+        dedup_key = brand_name.lower()
+        if dedup_key in seen_brands:
+            continue
+        seen_brands.add(dedup_key)
+
+        existing_med = None
+        db_score = 0.0
+        db_gate = "rejected_low_confidence"
+        db_prompt = None
+
+        if all_db_names:
+            matched_db_name, db_score, db_gate, db_prompt = hybrid_lasa_match(
+                brand_name, all_db_names
+            )
+            if matched_db_name and db_gate in {"auto_accepted", "needs_user_confirmation"}:
+                existing_med = db_brand_map[matched_db_name.lower()]
+
+        if existing_med:
+            gen_name = existing_med.generic_name or brand_name
+            active_salts = extract_active_salts(gen_name, brand_name)
+            candidates.append({
+                "brand": existing_med.brand_name,
+                "brand_name": existing_med.brand_name,
+                "ocr_raw_read": brand_name,
+                "generic_name": gen_name,
+                "active_ingredients": active_salts,
+                "strength": strength if strength != "Standard" else (existing_med.strength or "Standard"),
+                "dosage_form": form,
+                "manufacturer": existing_med.manufacturer or "Registered Partner",
+                "match_confidence": db_score,
+                "gate_status": db_gate,
+                "requires_confirmation": db_gate != "auto_accepted",
+                "confirmation_prompt": db_prompt,
+                "match_type": f"database_{db_gate}",
+            })
+        else:
+            gen_name, mfg, res_score, res_gate, res_prompt = get_drug_details(brand_name)
+            active_salts = extract_active_salts(gen_name, brand_name)
+
+            # Auto-learn and save verified new medicines into PostgreSQL
+            if res_gate == "auto_accepted":
+                _auto_cache_medicine_to_db(
+                    db=db,
+                    brand_name=brand_name,
+                    generic_name=gen_name,
+                    manufacturer=mfg,
+                    dosage_form=form,
+                    strength=strength,
+                    db_brand_map=db_brand_map,
+                )
+                all_db_names = list(db_brand_map.keys())
+
+            candidates.append({
+                "brand": brand_name,
+                "brand_name": brand_name,
+                "ocr_raw_read": brand_name,
+                "generic_name": gen_name,
+                "active_ingredients": active_salts,
+                "strength": strength,
+                "dosage_form": form,
+                "manufacturer": mfg,
+                "match_confidence": res_score,
+                "gate_status": res_gate,
+                "requires_confirmation": res_gate != "auto_accepted",
+                "confirmation_prompt": res_prompt,
+                "match_type": f"resolved_{res_gate}",
+            })
+
+    return candidates
+
+
 def process_prescription_image(db: Session, file: UploadFile):
     file_path = validate_and_save_image(file)
     clahe_path = None
@@ -589,100 +758,39 @@ def process_prescription_image(db: Session, file: UploadFile):
         if not extracted_text or len(extracted_text) < 3:
             extracted_text = file.filename.replace("_", " ").replace(".png", "").replace(".jpg", "")
 
-        candidates = []
-        seen_brands = set()
         raw_lines = [line.strip() for line in extracted_text.split('\n') if len(line.strip()) > 2]
-
         medicine_lines = [line for line in raw_lines if not is_noise_or_header_line(line)]
         if not medicine_lines:
             medicine_lines = raw_lines
 
         all_db_meds = db.query(MedicineBrand).filter(MedicineBrand.brand_name.isnot(None)).all()
         db_brand_map = {m.brand_name.lower(): m for m in all_db_meds}
-        all_db_names = list(db_brand_map.keys())
 
-        for line in medicine_lines[:15]:
-            brand_name, strength, form = smart_parse_line(line)
-            if brand_name == "Unknown Medicine" or len(brand_name) < 2:
-                continue
+        candidates = _parse_lines_to_candidates(medicine_lines, db, db_brand_map)
 
-            dedup_key = brand_name.lower()
-            if dedup_key in seen_brands:
-                continue
-            seen_brands.add(dedup_key)
+        # Trigger Gemini Vision on the original raw camera photo whenever:
+        # 1) No auto-accepted medicines were found, OR
+        # 2) Some lines were rejected as unreadable (mixed printed + handwritten prescription), OR
+        # 3) Local OCR extracted very little text (< 25 chars, typical for cursive camera photos)
+        has_unreadable_lines = any(c["gate_status"] == "rejected_low_confidence" for c in candidates)
+        no_strong_match = not any(c["gate_status"] == "auto_accepted" for c in candidates)
 
-            # 1. Hybrid Trigram + Double Metaphone Lookup in PostgreSQL Database
-            existing_med = None
-            db_score = 0.0
-            db_gate = "rejected_low_confidence"
-            db_prompt = None
-
-            if all_db_names:
-                matched_db_name, db_score, db_gate, db_prompt = hybrid_lasa_match(
-                    brand_name, all_db_names
+        if no_strong_match or has_unreadable_lines or len(extracted_text.strip()) < 25:
+            vision_lines = extract_medicines_with_gemini_vision(file_path)
+            if vision_lines:
+                extracted_text = "\n".join(vision_lines)
+                vision_candidates = _parse_lines_to_candidates(
+                    vision_lines, db, db_brand_map
                 )
-                if matched_db_name and db_gate in {"auto_accepted", "needs_user_confirmation"}:
-                    existing_med = db_brand_map[matched_db_name.lower()]
+                kept_local = [c for c in candidates if c["gate_status"] == "auto_accepted"]
+                seen = {c["brand_name"].lower() for c in kept_local}
+                for vc in vision_candidates:
+                    if vc["brand_name"].lower() not in seen:
+                        seen.add(vc["brand_name"].lower())
+                        kept_local.append(vc)
+                if kept_local:
+                    candidates = kept_local
 
-            if existing_med:
-                gen_name = existing_med.generic_name or brand_name
-                active_salts = extract_active_salts(gen_name, brand_name)
-                candidates.append({
-                    "brand": existing_med.brand_name,
-                    "brand_name": existing_med.brand_name,
-                    "ocr_raw_read": brand_name,
-                    "generic_name": gen_name,
-                    "active_ingredients": active_salts,
-                    "strength": strength if strength != "Standard" else (existing_med.strength or "Standard"),
-                    "dosage_form": form,
-                    "manufacturer": existing_med.manufacturer or "Registered Partner",
-                    "match_confidence": db_score,
-                    "gate_status": db_gate,
-                    "requires_confirmation": db_gate != "auto_accepted",
-                    "confirmation_prompt": db_prompt,
-                    "match_type": f"database_{db_gate}"
-                })
-            else:
-                # 2. 3-Tier Salt Resolution + LASA Gate + Auto-Caching (only auto-cache high-confidence matches)
-                gen_name, mfg, res_score, res_gate, res_prompt = get_drug_details(brand_name)
-                active_salts = extract_active_salts(gen_name, brand_name)
-
-                # Never pollute PostgreSQL cache with low-confidence OCR garbage
-                if res_gate == "auto_accepted":
-                    try:
-                        new_med = MedicineBrand(
-                            brand_name=brand_name,
-                            generic_name=gen_name,
-                            normalized_brand_name=re.sub(
-                                r"\s+", " ", brand_name.strip().lower()
-                            ),
-                            manufacturer=mfg,
-                            dosage_form=form,
-                            strength=strength,
-                        )
-                        db.add(new_med)
-                        db.commit()
-                        db.refresh(new_med)
-                    except Exception:
-                        db.rollback()
-
-                candidates.append({
-                    "brand": brand_name,
-                    "brand_name": brand_name,
-                    "ocr_raw_read": brand_name,
-                    "generic_name": gen_name,
-                    "active_ingredients": active_salts,
-                    "strength": strength,
-                    "dosage_form": form,
-                    "manufacturer": mfg,
-                    "match_confidence": res_score,
-                    "gate_status": res_gate,
-                    "requires_confirmation": res_gate != "auto_accepted",
-                    "confirmation_prompt": res_prompt,
-                    "match_type": f"resolved_{res_gate}"
-                })
-
-        # Deduplicate overlapping brand entries (e.g., "Dolo" vs "Dolo 650") & salt-only lines ("Paracetamol")
         high_conf_brands = [
             c for c in candidates
             if c["gate_status"] == "auto_accepted"
@@ -704,19 +812,16 @@ def process_prescription_image(db: Session, file: UploadFile):
             for c in candidates:
                 b_low = c["brand"].lower().strip()
                 b_canon = canonical_salt(b_low)
-                # Drop salt-only line when a branded medicine for that canonical salt is already present
                 if any(canonical_salt(s) in branded_salts for s in c["active_ingredients"]) and (
                     b_canon == canonical_salt(c["generic_name"]) or b_canon in branded_salts
                 ):
                     continue
-                # Drop base brand ("Dolo") when exact strength brand ("Dolo 650") is present
                 if b_low in specific_bases and not any(ch.isdigit() for ch in b_low):
                     continue
                 filtered.append(c)
             if filtered:
                 candidates = filtered
 
-        # Drop rejected_low_confidence packaging junk when at least one valid medicine was found
         valid_candidates = [c for c in candidates if c["gate_status"] != "rejected_low_confidence"]
         if valid_candidates:
             candidates = valid_candidates
@@ -735,7 +840,7 @@ def process_prescription_image(db: Session, file: UploadFile):
                 "gate_status": "rejected_low_confidence",
                 "requires_confirmation": True,
                 "confirmation_prompt": "Could not clearly read medication text. Please retake photo or enter manually.",
-                "match_type": "fallback"
+                "match_type": "fallback",
             })
 
         any_needs_confirm = any(c.get("requires_confirmation") for c in candidates)
@@ -750,10 +855,9 @@ def process_prescription_image(db: Session, file: UploadFile):
                 "One or more medicines require user confirmation due to LASA or OCR confidence."
                 if any_needs_confirm
                 else "All medicines matched with high confidence."
-            )
+            ),
         }
     finally:
-        # Always remove temporary upload & preprocessed images to prevent disk/tmpfs bloat
         for tmp_path in {file_path, clahe_path, sauvola_path}:
             try:
                 if tmp_path and os.path.exists(tmp_path):
