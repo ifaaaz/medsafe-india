@@ -322,8 +322,8 @@ def run_ocr_extraction(clahe_path: str, sauvola_path: str) -> str:
 
 def extract_medicines_with_gemini_vision(raw_image_path: str) -> list[str]:
     """
-    Uses Gemini 2.5 Flash Vision with automatic API key rotation on the clean
-    original camera photo (not binarized/CLAHE) to decipher messy doctor handwriting.
+    Uses Gemini 2.5 Flash Vision on the clean original camera photo
+    to decipher messy doctor handwriting and multi-column prescription tables.
     """
     if not raw_image_path or not os.path.exists(raw_image_path):
         return []
@@ -347,25 +347,39 @@ def extract_medicines_with_gemini_vision(raw_image_path: str) -> list[str]:
         img_bytes = buf.tobytes()
 
         prompt = (
-            "You are an expert Indian clinical pharmacist reading a messy, cursive doctor's prescription "
-            "or medicine strip photo. Extract EVERY prescribed medicine (brand name or generic salt) "
+            "You are an expert Indian clinical pharmacist reading a messy, cursive doctor's prescription, "
+            "medicine strip photo, or prescription table. Extract EVERY prescribed medicine (brand name or generic salt) "
             "along with its strength (e.g., 500mg, 40mg, 5ml) and dosage form (Tablet, Capsule, Syrup, Injection). "
+            "If both brand and generic appear in parentheses like 'Telma (Telmisartan)', put the brand name 'Telma' in brand_or_salt. "
             "Fix obvious cursive handwriting misspellings (for example: 'warfin' -> 'Warfarin', "
             "'digoxn' -> 'Digoxin', 'pantp' -> 'Pantop', 'azthral' -> 'Azithral'). "
             "Ignore clinic headers, patient details, doctor signatures, and dosing schedules like 1-0-1 or BD."
         )
 
-        response = generate_with_key_rotation(
-            contents=[
-                types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=HandwritingPrescriptionList,
-                temperature=0.1,
-            ),
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=HandwritingPrescriptionList,
+            temperature=0.1,
         )
+        contents = [
+            types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+            prompt,
+        ]
+
+        try:
+            response = generate_with_key_rotation(contents=contents, config=config)
+        except Exception as rot_err:
+            print(f"[OCR Vision Rotation Fallback]: {rot_err}")
+            single_key = os.getenv("GEMINI_API_KEY")
+            if not single_key:
+                return []
+            from google import genai
+            client = genai.Client(api_key=single_key)
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=contents,
+                config=config,
+            )
 
         parsed = HandwritingPrescriptionList.model_validate_json(response.text)
         lines = []
@@ -376,8 +390,10 @@ def extract_medicines_with_gemini_vision(raw_image_path: str) -> list[str]:
             strength = item.strength.strip() if item.strength and item.strength.lower() != "standard" else ""
             form = item.dosage_form.strip() if item.dosage_form else "Tablet"
             lines.append(f"{form} {name} {strength}".strip())
+        print(f"[OCR Gemini Vision Extracted]: {lines}")
         return lines
-    except Exception:
+    except Exception as e:
+        print(f"[OCR Gemini Vision Failed]: {e}")
         return []
 
 
@@ -390,7 +406,10 @@ def lookup_rxnorm_and_openfda(query_name: str):
     clean_query = re.sub(
         r'\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml)?\b', '', query_name, flags=re.IGNORECASE
     ).strip()
-    if not clean_query:
+
+    # Reject short 1-3 character OCR fragments (e.g. "Wo", "Chg Ox") to prevent false matches
+    alpha_len = len(re.sub(r'[^a-zA-Z]', '', clean_query))
+    if alpha_len < 4:
         return None, None
 
     try:
@@ -446,6 +465,8 @@ def get_drug_details(brand_name: str):
     INDIAN_BRAND_MAP = [
         (["warf", "warfin", "warfarin"], ("Warfarin Sodium", "Cipla Limited")),
         (["digoxin", "lanoxin"], ("Digoxin", "GSK India")),
+        (["brufen", "ibuprofen"], ("Ibuprofen", "Abbott India")),
+        (["glucophage", "metformin", "glycomet"], ("Metformin Hydrochloride", "Franco-Indian / USV")),
         (["losar", "losartan"], ("Losartan Potassium", "Unichem Laboratories")),
         (["lasix", "furosemide"], ("Furosemide", "Sanofi India")),
         (["forcan", "fluka", "zocon", "fluconazole"], ("Fluconazole", "Cipla Limited")),
@@ -462,7 +483,6 @@ def get_drug_details(brand_name: str):
         (["acitrom"], ("Acenocoumarol", "Abbott India")),
         (["atorva", "lipitor", "atorvastatin"], ("Atorvastatin", "Zydus Cadila")),
         (["azithral", "azee", "azithromycin"], ("Azithromycin", "Alembic Pharmaceuticals")),
-        (["metformin", "glycomet"], ("Metformin Hydrochloride", "USV Private Limited")),
         (["zerodol-sp", "zerodol sp"], ("Aceclofenac + Paracetamol + Serratiopeptidase", "Ipca Laboratories")),
         (["zerodol"], ("Aceclofenac", "Ipca Laboratories")),
         (["montair", "montek"], ("Montelukast + Levocetirizine", "Cipla / Sun Pharma")),
@@ -535,7 +555,7 @@ def _auto_cache_medicine_to_db(
 ) -> None:
     """Persist verified new medicines into PostgreSQL so future scans resolve instantaneously."""
     norm_key = re.sub(r"\s+", " ", brand_name.strip().lower())
-    if not norm_key or norm_key in db_brand_map:
+    if not norm_key or len(re.sub(r"[^a-zA-Z]", "", norm_key)) < 4 or norm_key in db_brand_map:
         return
 
     try:
@@ -613,7 +633,7 @@ def smart_parse_line(line_text: str):
 
     clean = re.sub(r'\b(tablets?|capsules?|ip|bp|usp)\b', '', clean, flags=re.IGNORECASE)
     clean = re.sub(r'\(.*?\)', '', clean)
-    clean = re.sub(r'[^\w\s\-]', '', clean).strip(' -')
+    clean = re.sub(r'[^a-zA-Z0-9\s\-]', '', clean).strip(' -_')
 
     if '-' in clean:
         brand_name = '-'.join(part.capitalize() for part in clean.split('-') if part)
@@ -628,12 +648,13 @@ def is_noise_or_header_line(line: str) -> bool:
     if len(lower) < 3:
         return True
 
-    stripped_parens = re.sub(r'[\(\)\[\]\.,:;°®™]', '', lower).strip()
+    stripped_parens = re.sub(r'[\(\)\[\]\.,:;°®™_]', '', lower).strip()
     noise_exact = {
         "morning", "afternoon", "night", "evening", "food", "after food",
         "before food", "breakfast", "before breakfast", "after breakfast",
         "lunch", "before lunch", "after lunch", "dinner", "before dinner",
         "after dinner", "rx", "rx:", "advice", "diagnosis", "signature",
+        "medicines", "medicine", "strength", "frequency", "dosage",
         "tab", "tabs", "tablet", "tablets", "cap", "caps", "capsule",
         "capsules", "syp", "syrup", "inj", "injection", "oint", "drops"
     }
@@ -768,21 +789,27 @@ def process_prescription_image(db: Session, file: UploadFile):
 
         candidates = _parse_lines_to_candidates(medicine_lines, db, db_brand_map)
 
-        # Trigger Gemini Vision on the original raw camera photo whenever:
-        # 1) No auto-accepted medicines were found, OR
-        # 2) Some lines were rejected as unreadable (mixed printed + handwritten prescription), OR
-        # 3) Local OCR extracted very little text (< 25 chars, typical for cursive camera photos)
+        # Trigger Gemini Vision on the clean original image whenever:
+        # 1) Zero medicines matched locally, OR
+        # 2) Any line failed to match (mixed printed + handwritten or multi-column tables), OR
+        # 3) Local OCR extracted very little text (< 25 chars)
+        accepted_count = sum(
+            1 for c in candidates if c["gate_status"] in {"auto_accepted", "needs_user_confirmation"}
+        )
         has_unreadable_lines = any(c["gate_status"] == "rejected_low_confidence" for c in candidates)
-        no_strong_match = not any(c["gate_status"] == "auto_accepted" for c in candidates)
+        missed_lines = accepted_count < len(medicine_lines)
 
-        if no_strong_match or has_unreadable_lines or len(extracted_text.strip()) < 25:
+        if accepted_count == 0 or has_unreadable_lines or missed_lines or len(extracted_text.strip()) < 25:
             vision_lines = extract_medicines_with_gemini_vision(file_path)
             if vision_lines:
                 extracted_text = "\n".join(vision_lines)
                 vision_candidates = _parse_lines_to_candidates(
                     vision_lines, db, db_brand_map
                 )
-                kept_local = [c for c in candidates if c["gate_status"] == "auto_accepted"]
+                kept_local = [
+                    c for c in candidates
+                    if c["gate_status"] in {"auto_accepted", "needs_user_confirmation"}
+                ]
                 seen = {c["brand_name"].lower() for c in kept_local}
                 for vc in vision_candidates:
                     if vc["brand_name"].lower() not in seen:
