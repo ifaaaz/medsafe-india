@@ -278,7 +278,7 @@ def preprocess_image(image_path: str) -> tuple[str, str]:
 
 
 def run_ocr_extraction(clahe_path: str, sauvola_path: str) -> str:
-    """Primary RapidOCR (lazy ONNX) -> Secondary Tesseract (Sauvola) -> Cloud OCR fallback."""
+    """Primary RapidOCR (lazy ONNX) -> Secondary Tesseract (Sauvola) with strict timeout."""
     engine = get_rapid_ocr()
     if engine is not None:
         try:
@@ -292,28 +292,11 @@ def run_ocr_extraction(clahe_path: str, sauvola_path: str) -> str:
             pass
 
     try:
-        text = pytesseract.image_to_string(sauvola_path, config="--psm 6").strip()
+        text = pytesseract.image_to_string(
+            sauvola_path, config="--psm 6", timeout=5
+        ).strip()
         if text:
             return text
-    except Exception:
-        pass
-
-    try:
-        with open(clahe_path, "rb") as img_file:
-            ocr_res = requests.post(
-                "https://api.ocr.space/parse/image",
-                files={"file": img_file},
-                data={
-                    "apikey": os.getenv("OCR_SPACE_API_KEY", "helloworld"),
-                    "language": "eng",
-                    "OCREngine": "2",
-                },
-                timeout=8,
-            )
-            if ocr_res.status_code == 200:
-                parsed = ocr_res.json().get("ParsedResults", [])
-                if parsed:
-                    return parsed[0].get("ParsedText", "").strip()
     except Exception:
         pass
 
@@ -323,7 +306,7 @@ def run_ocr_extraction(clahe_path: str, sauvola_path: str) -> str:
 def extract_medicines_with_gemini_vision(raw_image_path: str) -> list[str]:
     """
     Uses Gemini 2.5 Flash Vision on the clean original camera photo
-    to decipher messy doctor handwriting and multi-column prescription tables.
+    to decipher messy doctor handwriting, shiny foil strips, and prescription tables.
     """
     if not raw_image_path or not os.path.exists(raw_image_path):
         return []
@@ -349,11 +332,13 @@ def extract_medicines_with_gemini_vision(raw_image_path: str) -> list[str]:
         prompt = (
             "You are an expert Indian clinical pharmacist reading a messy, cursive doctor's prescription, "
             "medicine strip photo, or prescription table. Extract EVERY prescribed medicine (brand name or generic salt) "
-            "along with its strength (e.g., 500mg, 40mg, 5ml) and dosage form (Tablet, Capsule, Syrup, Injection). "
-            "If both brand and generic appear in parentheses like 'Telma (Telmisartan)', put the brand name 'Telma' in brand_or_salt. "
+            "along with its strength (e.g., 500mg, 650mg, 40mg, 5ml) and dosage form (Tablet, Capsule, Syrup, Injection). "
+            "If both brand and generic appear like 'Dolo 650 Paracetamol Tablets IP' or 'Telma (Telmisartan)', "
+            "put the brand name ('Dolo 650' or 'Telma') in brand_or_salt. "
             "Fix obvious cursive handwriting misspellings (for example: 'warfin' -> 'Warfarin', "
             "'digoxn' -> 'Digoxin', 'pantp' -> 'Pantop', 'azthral' -> 'Azithral'). "
-            "Ignore clinic headers, patient details, doctor signatures, and dosing schedules like 1-0-1 or BD."
+            "Ignore clinic headers, manufacturer names (like Mankind, Cipla), batch/expiry/MRP codes, patient details, "
+            "doctor signatures, and dosing schedules like 1-0-1 or BD."
         )
 
         config = types.GenerateContentConfig(
@@ -389,7 +374,10 @@ def extract_medicines_with_gemini_vision(raw_image_path: str) -> list[str]:
                 continue
             strength = item.strength.strip() if item.strength and item.strength.lower() != "standard" else ""
             form = item.dosage_form.strip() if item.dosage_form else "Tablet"
-            lines.append(f"{form} {name} {strength}".strip())
+            if strength and strength.lower() in name.lower():
+                lines.append(f"{form} {name}".strip())
+            else:
+                lines.append(f"{form} {name} {strength}".strip())
         print(f"[OCR Gemini Vision Extracted]: {lines}")
         return lines
     except Exception as e:
@@ -402,14 +390,14 @@ def extract_medicines_with_gemini_vision(raw_image_path: str) -> list[str]:
 # ==============================================================================
 
 def lookup_rxnorm_and_openfda(query_name: str):
-    """Automatically resolve any unseen brand or generic name via NIH RxNorm + OpenFDA."""
+    """Fast external lookup (1.2s max timeout) only for clean, plausible drug names."""
     clean_query = re.sub(
         r'\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml)?\b', '', query_name, flags=re.IGNORECASE
     ).strip()
 
-    # Reject short 1-3 character OCR fragments (e.g. "Wo", "Chg Ox") to prevent false matches
+    # Reject short fragments or multi-word noisy OCR lines
     alpha_len = len(re.sub(r'[^a-zA-Z]', '', clean_query))
-    if alpha_len < 4:
+    if alpha_len < 4 or len(clean_query.split()) > 3:
         return None, None
 
     try:
@@ -417,7 +405,7 @@ def lookup_rxnorm_and_openfda(query_name: str):
             f'https://api.fda.gov/drug/label.json?search=openfda.brand_name:"{clean_query}"'
             f'+openfda.generic_name:"{clean_query}"&limit=1'
         )
-        res = requests.get(url, timeout=2.5)
+        res = requests.get(url, timeout=1.2)
         if res.status_code == 200:
             results = res.json().get("results", [])
             if results:
@@ -436,13 +424,13 @@ def lookup_rxnorm_and_openfda(query_name: str):
             f"https://rxnav.nlm.nih.gov/REST/approximateTerm.json?"
             f"term={requests.utils.quote(clean_query)}&maxEntries=1"
         )
-        rx_res = requests.get(rx_url, timeout=2.5)
+        rx_res = requests.get(rx_url, timeout=1.2)
         if rx_res.status_code == 200:
             candidates = rx_res.json().get("approximateGroup", {}).get("candidate", [])
             if candidates and candidates[0].get("rxcui"):
                 rxcui = candidates[0]["rxcui"]
                 prop_url = f"https://rxnav.nlm.nih.gov/REST/rxcui/{rxcui}/related.json?tty=IN+PIN"
-                prop_res = requests.get(prop_url, timeout=2.5)
+                prop_res = requests.get(prop_url, timeout=1.2)
                 if prop_res.status_code == 200:
                     groups = prop_res.json().get("relatedGroup", {}).get("conceptGroup", [])
                     ingredients = []
@@ -459,7 +447,7 @@ def lookup_rxnorm_and_openfda(query_name: str):
     return None, None
 
 
-def get_drug_details(brand_name: str):
+def get_drug_details(brand_name: str, allow_external_api: bool = True):
     key = brand_name.lower().strip()
 
     INDIAN_BRAND_MAP = [
@@ -477,7 +465,7 @@ def get_drug_details(brand_name: str):
         (["pantop", "pan 40", "pan40", "pantoprazole"], ("Pantoprazole", "Aristo Pharmaceuticals")),
         (["razo-d", "razod"], ("Rabeprazole + Domperidone", "Dr. Reddy's Laboratories")),
         (["razo", "rabeprazole"], ("Rabeprazole", "Dr. Reddy's Laboratories")),
-        (["dolo", "crocin", "calpol", "paracetamol"], ("Paracetamol", "Micro Labs / GSK")),
+        (["dolo", "dolo 650", "dolo650", "crocin", "calpol", "paracetamol"], ("Paracetamol", "Micro Labs / GSK")),
         (["augmentin", "moxikind", "clavam"], ("Amoxicillin + Clavulanic Acid", "GSK / Mankind")),
         (["ecosprin", "aspirin"], ("Acetylsalicylic Acid (Aspirin)", "USV Private Limited")),
         (["acitrom"], ("Acenocoumarol", "Abbott India")),
@@ -506,10 +494,11 @@ def get_drug_details(brand_name: str):
         salt, mfg = term_lookup[matched_term]
         return salt, mfg, score, gate_status, confirm_prompt
 
-    # Tier 2: Live NIH RxNorm + OpenFDA lookup for any new/unseen drug (auto-cached to PostgreSQL)
-    api_generic, api_mfg = lookup_rxnorm_and_openfda(brand_name)
-    if api_generic:
-        return api_generic, api_mfg, 0.88, "auto_accepted", None
+    # Tier 2: Live NIH RxNorm + OpenFDA lookup (skipped on initial raw Tesseract pass)
+    if allow_external_api:
+        api_generic, api_mfg = lookup_rxnorm_and_openfda(brand_name)
+        if api_generic:
+            return api_generic, api_mfg, 0.88, "auto_accepted", None
 
     # Tier 3: Standard INN suffix recognition
     INN_SUFFIX_HINTS = {
@@ -686,6 +675,7 @@ def _parse_lines_to_candidates(
     lines: list[str],
     db: Session,
     db_brand_map: dict[str, MedicineBrand],
+    allow_external_api: bool = True,
 ) -> list[dict]:
     candidates = []
     seen_brands = set()
@@ -732,7 +722,9 @@ def _parse_lines_to_candidates(
                 "match_type": f"database_{db_gate}",
             })
         else:
-            gen_name, mfg, res_score, res_gate, res_prompt = get_drug_details(brand_name)
+            gen_name, mfg, res_score, res_gate, res_prompt = get_drug_details(
+                brand_name, allow_external_api=allow_external_api
+            )
             active_salts = extract_active_salts(gen_name, brand_name)
 
             # Auto-learn and save verified new medicines into PostgreSQL
@@ -787,11 +779,14 @@ def process_prescription_image(db: Session, file: UploadFile):
         all_db_meds = db.query(MedicineBrand).filter(MedicineBrand.brand_name.isnot(None)).all()
         db_brand_map = {m.brand_name.lower(): m for m in all_db_meds}
 
-        candidates = _parse_lines_to_candidates(medicine_lines, db, db_brand_map)
+        # Pass 1: Fast local-only lookup (skip external APIs on noisy raw OCR lines)
+        candidates = _parse_lines_to_candidates(
+            medicine_lines, db, db_brand_map, allow_external_api=False
+        )
 
         # Trigger Gemini Vision on the clean original image whenever:
         # 1) Zero medicines matched locally, OR
-        # 2) Any line failed to match (mixed printed + handwritten or multi-column tables), OR
+        # 2) Any line failed to match (foil glare, mixed printed + handwritten, or tables), OR
         # 3) Local OCR extracted very little text (< 25 chars)
         accepted_count = sum(
             1 for c in candidates if c["gate_status"] in {"auto_accepted", "needs_user_confirmation"}
@@ -803,8 +798,9 @@ def process_prescription_image(db: Session, file: UploadFile):
             vision_lines = extract_medicines_with_gemini_vision(file_path)
             if vision_lines:
                 extracted_text = "\n".join(vision_lines)
+                # Pass 2: Full resolution including RxNorm/OpenFDA on clean Vision items
                 vision_candidates = _parse_lines_to_candidates(
-                    vision_lines, db, db_brand_map
+                    vision_lines, db, db_brand_map, allow_external_api=True
                 )
                 kept_local = [
                     c for c in candidates
